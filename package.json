@@ -1,0 +1,9 @@
+{
+  "name": "neon-arena",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Low-poly wave-survival FPS for the browser, with a headless simulation for bots",
+  "type": "module",
+  "exports": { "./sim": "./src/sim/index.js" },
+  "scripts": { "serve": "python3 -m http.server 8000" }
+}

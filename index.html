@@ -260,6 +260,7 @@ const CONFIG = {
   render: { maxPixelRatio: 1.5, fov: 75, sprintFovBoost: 6, viewmodelFov: 55, shadowMapSize: 2048,
             fogColor: 0x140b26, fogNear: 35, fogFar: 150 },
   loop: { maxDelta: 0.05 },
+  stateApi: { maxEvents: 1000 }, // size of the event ring read by neonArena.getEvents()
   player: {
     maxHealth: 100, radius: 0.4, height: 1.75, eyeHeight: 1.6,
     walkSpeed: 6.5, sprintSpeed: 10.5, groundAccel: 70, airAccel: 16,
@@ -1309,6 +1310,7 @@ class Enemy extends Actor {
   get isUp() { return this.active; }
   spawn(x, y, z, diff) {
     const P = this.game.player, cfg = this.cfg;
+    this.id = ++Enemy.nextId; // stable per spawn (the Enemy objects themselves are pooled and reused)
     this.pos.set(x, y, z); this.vel.set(0, 0, 0); this.onGround = true; this.groundY = y;
     this.maxHp = this.hp = Math.round(cfg.hp * diff.hp);
     this.speed = cfg.speed * diff.speed * rand(0.92, 1.08); this.dmgScale = diff.dmg; this.fireRateScale = diff.fireRate;
@@ -1337,6 +1339,7 @@ class Enemy extends Actor {
     this.game.effects.shatter(this);
     this.deactivate();
     this.game.onEnemyKilled(this, head, byAlly);
+    this.game.emit('enemyKilled', { id: this.id, enemyType: this.type, head: !!head, byAlly: !!byAlly, pos: v3(this.pos) });
   }
   steer(dt, dist, dx, dz) {
     const T = this.target, sameLevel = Math.abs(T.groundY - this.pos.y) < 0.7;
@@ -1460,6 +1463,8 @@ class Enemy extends Actor {
 // Ally — squadmates: 'melee' (energy blade) or 'ranged' (burst rifle). They follow the player
 // in formation, engage nearby hostiles, and are reinforced at the start of every wave.
 const _aPos = new THREE.Vector3(), _aEnd = new THREE.Vector3(), _aN = new THREE.Vector3();
+Enemy.nextId = 0;
+
 class Ally extends Actor {
   constructor(game, role, index) {
     super(); this.initActor(game, role === 'melee' ? 'allyMelee' : 'allyRanged', CONFIG.allies[role]);
@@ -1488,6 +1493,7 @@ class Ally extends Actor {
     this.game.effects.shatter(this);
     this.alive = false; this.group.visible = false; this.target = null;
     this.game.onAllyDown(this);
+    this.game.emit('allyDown', { index: this.index, role: this.role, pos: v3(this.pos) });
   }
   findTarget() {
     const g = this.game, P = g.player, C = CONFIG.allies;
@@ -1699,7 +1705,7 @@ class PickupManager {
       if (!gained) return false;
       g.hud.popup('+AMMO', '#ffb02b');
     }
-    g.audio.play('pickup'); g.tutEvent('pickup', it.type); return true;
+    g.audio.play('pickup'); g.tutEvent('pickup', it.type); g.emit('pickup', { pickupType: it.type }); return true;
   }
   update(dt) {
     const g = this.game, P = g.player, C = CONFIG.pickups;
@@ -2033,6 +2039,7 @@ class Player {
     const g = this.game;
     if (!this.alive || g.state !== 'playing' || this.invulnT > 0) return;
     this.health -= amount;
+    g.emit('playerDamaged', { amount, health: Math.max(0, this.health), from: src ? v3(src) : null });
     g.hud.onDamage(amount, src); g.audio.play('hurt'); g.effects.addShake(Math.min(0.5, amount / 40));
     if (this.health <= 0) {
       if (g.mode === 'tutorial') { this.health = 1; return; } // you can't die in training
@@ -2066,6 +2073,7 @@ class WaveManager {
     if (w >= 2 && !q.includes('shooter')) q[q.length - 1] = 'shooter';
     if (isBoss) q.unshift('boss');
     this.queue = q; this.spawnTimer = 0.4; this.state = 'active';
+    g.emit('waveStart', { wave: w, boss: isBoss, count: q.length });
     const revived = g.reinforceSquad();
     g.hud.banner(`WAVE ${w}`, isBoss ? '⚠ WARDEN INBOUND ⚠' : `${q.length} HOSTILES${revived && w > 1 ? ' · SQUAD REINFORCED' : ''}`, 2.4);
     g.audio.play(isBoss ? 'boss' : 'wave');
@@ -2088,6 +2096,7 @@ class WaveManager {
     if (!this.queue.length && g.enemies.length === 0) {
       this.state = 'intermission'; this.timer = W.breakTime;
       const bonus = Math.round(this.wave * W.clearBonusPerWave * g.scoreMult); g.score += bonus;
+      g.emit('waveCleared', { wave: this.wave, bonus });
       g.hud.banner('WAVE CLEARED', `+${bonus} BONUS`, 1.9); g.audio.play('clear');
     }
   }
@@ -2421,6 +2430,7 @@ class Game {
 
     this.input.onLockChange = (l) => this.onLockChange(l);
     this.input.onLockError = () => this.onLockError();
+    this.frame = 0; this.events = []; this.eventSeq = 0; // readable-state bookkeeping (see GameStateAPI)
     this.state = 'menu'; this.wantPlay = false; this.menuT = 0;
     this.bindUI(); this.reset(); this.warmup();
     window.addEventListener('resize', () => this.onResize());
@@ -2525,6 +2535,7 @@ class Game {
     this.refreshMenuInfo();
   }
   setState(s) {
+    if (this.events && s !== this.state) this.emit('stateChange', { from: this.state, to: s });
     this.state = s;
     this.ui.start.classList.toggle('hidden', s !== 'menu');
     this.ui.pause.classList.toggle('hidden', s !== 'paused');
@@ -2572,6 +2583,7 @@ class Game {
     const $go = (id) => document.getElementById(id);
     if (this.state !== 'playing') return;
     this.setState('gameover'); this.input.exitLock(); this.audio.play('gameover');
+    this.emit('gameOver', { score: this.score, wave: this.waves.wave, kills: this.kills, squadKills: this.squadKills });
     this.loadHighScore();
     const newHs = this.score > this.highScore;
     if (newHs) { this.highScore = this.score; Store.set(this.hsKey(), this.highScore); }
@@ -2612,6 +2624,12 @@ class Game {
     _v1.set(x, y + 0.2, z); _v2.set(0, 1, 0); this.effects.burst(_v1, _v2, 26, e.glowColor, 6, 0.5, 0.7, 0.07, 2);
     this.audio.play('spawn', this.volumeAt(_v1));
     return e;
+  }
+  // Append to the readable event log (a bounded ring; read it with neonArena.getEvents(sinceSeq)).
+  emit(type, data) {
+    const E = this.events; if (!E) return;
+    E.push({ seq: ++this.eventSeq, frame: this.frame, time: round3(this.time), ...data, type }); // `type` last so data can't clobber it
+    if (E.length > CONFIG.stateApi.maxEvents) E.splice(0, E.length - CONFIG.stateApi.maxEvents);
   }
   tutEvent(name, data) { if (this.tutorial && this.tutorial.active) this.tutorial.onEvent(name, data); }
   onEnemyKilled(e, head, byAlly) {
@@ -2709,6 +2727,7 @@ class Game {
       const killed = en.takeDamage(rec.dmg, rec.head);
       if (killed) kind = 'kill'; else if (rec.head && kind !== 'kill') kind = 'head'; else if (!kind) kind = 'hit';
     }
+    this.emit('shot', { weapon: w.key, result: kind || 'miss', enemiesHit: hm.size });
     if (kind) { this.hud.hitMarker(kind); if (kind === 'head') A.play('headshot'); else if (kind === 'hit') A.play('hit'); }
     const growth = 1 + Math.min(w.burst * c.recoilGrowth, c.recoilGrowthMax);
     P.recoilPitch = Math.min(0.3, P.recoilPitch + c.recoil * growth);
@@ -2738,6 +2757,7 @@ class Game {
       const killed = e.takeDamage(G.damage * (0.25 + 0.75 * (1 - d / R)), false);
       kind = killed ? 'kill' : (kind || 'hit');
     }
+    this.emit('explosion', { pos: v3(pos), result: kind || 'miss' });
     if (kind) this.hud.hitMarker(kind);
     const pd = Math.hypot(P.pos.x - pos.x, P.pos.y + 0.9 - pos.y, P.pos.z - pos.z);
     if (pd < G.radius && L.lineOfSight(pos.x, pos.y + 0.25, pos.z, P.pos.x, P.pos.y + 0.9, P.pos.z)) P.takeDamage(G.damage * G.selfDamageScale * (1 - pd / G.radius), pos);
@@ -2777,7 +2797,7 @@ class Game {
     this.level.update(dt, this.menuT);
   }
   update(dt) {
-    this.time += dt;
+    this.time += dt; this.frame++;
     const P = this.player;
     P.update(dt, this.input);
     this.level.update(dt, this.time);
@@ -2815,10 +2835,115 @@ class Game {
   }
 }
 
+// =====================================================================
+// GameStateAPI — a readable, JSON-only view of the game for bots and tools
+// =====================================================================
+// window.neonArena exposes plain objects (no Three.js types, no live references), so a snapshot
+// can be sent through JSON.stringify, page.evaluate() or postMessage unchanged.
+//
+// Coordinates: world units (≈ metres). Y is up, the floor is y = 0, and the arena spans
+// x, z ∈ [-arena.half, +arena.half]. Angles are radians. A yaw of 0 looks toward -Z; positive yaw
+// turns left (toward -X). The look direction is (-sin(yaw)·cos(pitch), sin(pitch), -cos(yaw)·cos(pitch)).
+// Infinite values (the pistol's reserve ammo) are reported as null.
+const STATE_SCHEMA_VERSION = 1;
+function round3(n) { return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : null; }
+function v3(v) { return { x: round3(v.x), y: round3(v.y), z: round3(v.z) }; }
+function jsonSafe(o) { return JSON.parse(JSON.stringify(o, (k, v) => (typeof v === 'number' && !Number.isFinite(v) ? null : v))); }
+
+function createStateAPI(game) {
+  const g = game;
+  // Where a target sits relative to the player's view: yaw and pitch offsets in radians (0, 0 = dead centre of the crosshair).
+  const relative = (eye, yaw, pitch, x, y, z) => {
+    const dx = x - eye.x, dy = y - eye.y, dz = z - eye.z, h = Math.hypot(dx, dz);
+    return { distance: round3(Math.hypot(h, dy)), yawOffset: round3(wrapAngle(Math.atan2(-dx, -dz) - yaw)), pitchOffset: round3(Math.atan2(dy, h) - pitch) };
+  };
+  const weapon = (w, i) => ({
+    slot: i + 1, key: w.key, name: w.cfg.name, auto: w.cfg.auto, mag: w.mag, magSize: w.cfg.magSize,
+    reserve: Number.isFinite(w.reserve) ? w.reserve : null, maxReserve: Number.isFinite(w.cfg.maxReserve) ? w.cfg.maxReserve : null,
+    reloading: w.reloading, reloadProgress: round3(w.reloadProgress), cooldown: round3(Math.max(0, w.cooldown)), spread: round3(w.spread),
+  });
+
+  function getState() {
+    const P = g.player, L = g.level, C = CONFIG.player, W = g.waves;
+    const yaw = P.yaw + P.recoilYaw, pitch = clamp(P.pitch + P.recoilPitch, -1.55, 1.55);
+    const eye = { x: P.pos.x, y: P.pos.y + P.eyeH, z: P.pos.z };
+    const cp = Math.cos(pitch);
+    const enemies = g.enemies.filter((e) => e.active).map((e) => {
+      const cy = e.pos.y + e.height * 0.5, headY = e.pos.y + e.height * 0.9;
+      return {
+        id: e.id, type: e.type, boss: e === g.boss, state: e.state, ranged: e.ranged, dummy: !!e.dummy,
+        hp: round3(e.hp), maxHp: e.maxHp, pos: v3(e.pos), vel: v3(e.vel), yaw: round3(e.yaw),
+        radius: e.radius, height: e.height, headY: round3(headY),
+        targetingPlayer: e.target === P,
+        visible: L.lineOfSight(eye.x, eye.y, eye.z, e.pos.x, cy, e.pos.z), // clear line from the player's eye to the body centre
+        ...relative(eye, yaw, pitch, e.pos.x, cy, e.pos.z),
+      };
+    });
+    return {
+      schemaVersion: STATE_SCHEMA_VERSION, frame: g.frame, time: round3(g.time),
+      phase: g.state, // 'menu' | 'playing' | 'paused' | 'gameover' | 'tutdone'
+      mode: g.mode, difficulty: g.difficulty, arena: { key: g.arenaKey, size: HALF * 2, half: HALF },
+      pointerLocked: g.input.locked, lastEventSeq: g.eventSeq,
+      score: g.score, highScore: g.highScore, kills: g.kills, squadKills: g.squadKills, combo: g.combo, comboMult: round3(g.comboMult),
+      player: {
+        alive: P.alive, health: round3(P.health), maxHealth: C.maxHealth, stamina: round3(P.stamina), maxStamina: C.maxStamina, exhausted: P.exhausted,
+        pos: v3(P.pos), vel: v3(P.vel), eye: v3(eye), yaw: round3(wrapAngle(P.yaw)), pitch: round3(P.pitch),
+        aim: { yaw: round3(wrapAngle(yaw)), pitch: round3(pitch), dir: v3({ x: -Math.sin(yaw) * cp, y: Math.sin(pitch), z: -Math.cos(yaw) * cp }) },
+        onGround: P.onGround, crouching: P.crouching, sprinting: P.sprinting,
+        rolling: P.rollT > 0, rollCooldown: round3(P.rollCD), invulnerable: P.invulnT > 0,
+        grenades: P.grenades, maxGrenades: CONFIG.grenade.max, grenadeCooldown: round3(Math.max(0, P.grenadeCD)),
+        weapon: weapon(P.weapon, P.current), switchingTo: P.switchTo >= 0 ? P.weapons[P.switchTo].key : null,
+        weapons: P.weapons.map(weapon),
+      },
+      wave: {
+        number: W.wave, state: W.state, // 'intermission' | 'active'
+        intermissionLeft: W.state === 'intermission' ? round3(Math.max(0, W.timer)) : 0,
+        queued: W.queue.length, alive: enemies.length, remaining: W.remaining,
+        bossWave: CONFIG.waves.bossEvery > 0 && W.wave > 0 && W.wave % CONFIG.waves.bossEvery === 0,
+      },
+      enemies,
+      allies: g.allies.map((a) => ({
+        index: a.index, role: a.role, alive: a.alive, hp: round3(Math.max(0, a.hp)), maxHp: a.maxHp, kills: a.kills,
+        pos: v3(a.pos), targetId: a.target && a.target.id != null ? a.target.id : null,
+      })),
+      projectiles: g.projectiles.items.filter((p) => p.active).map((p) => ({ kind: p.kind, pos: v3(p.mesh.position), vel: v3(p.vel), damage: round3(p.dmg) })),
+      grenades: g.grenades.items.filter((it) => it.active).map((it) => ({ pos: v3(it.mesh.position), vel: v3(it.vel), fuse: round3(it.fuse) })),
+      pickups: g.pickups.items.filter((it) => it.active).map((it) => ({
+        type: it.type, pos: v3(it.group.position), fromMap: it.fromMap, lifeLeft: Number.isFinite(it.life) ? round3(it.life) : null,
+      })),
+      tutorial: g.mode === 'tutorial' && g.tutorial.active
+        ? { step: g.tutorial.idx + 1, of: g.tutorial.steps.length, title: (g.tutorial.steps[g.tutorial.idx] || {}).title || null } : null,
+    };
+  }
+
+  // Static geometry: changes only when the map size changes (compare arena.key with getState().arena.key).
+  function getMap() {
+    const L = g.level, r3 = round3;
+    return {
+      arena: { key: g.arenaKey, size: HALF * 2, half: HALF },
+      boxes: L.boxes.map((b) => ({ minX: r3(b.minX), maxX: r3(b.maxX), minY: r3(b.minY), maxY: r3(b.maxY), minZ: r3(b.minZ), maxZ: r3(b.maxZ) })),
+      ramps: L.ramps.map((r) => ({ cx: r3(r.cx), cz: r3(r.cz), width: r3(r.W), length: r3(r.L), height: r3(r.H), dirX: r3(r.dx), dirZ: r3(r.dz) })),
+      playerStart: v3(L.playerStart), spawnPoints: L.spawnPoints.map(v3), pickupPoints: L.pickupPoints.map(v3),
+    };
+  }
+
+  return Object.freeze({
+    schemaVersion: STATE_SCHEMA_VERSION,
+    getState,
+    getMap,
+    getConfig: () => jsonSafe(CONFIG),
+    // Events with seq > sinceSeq (default: all retained). Pass the last seq you saw to read only new ones.
+    getEvents: (sinceSeq = 0) => g.events.filter((e) => e.seq > sinceSeq).map((e) => ({ ...e })),
+    // Ground height at (x, z), and whether a straight line between two points is clear of obstacles.
+    surfaceHeight: (x, z) => round3(g.level.surfaceTop(x, z)),
+    lineOfSight: (a, b) => g.level.lineOfSight(a.x, a.y, a.z, b.x, b.y, b.z),
+  });
+}
+
 try {
   const game = new Game();
+  window.neonArena = createStateAPI(game);
   window.__neonArenaReady = true;
-  void game;
 } catch (err) {
   window.__neonArenaReady = true;
   const b = document.getElementById('play-btn'); b.textContent = 'UNAVAILABLE'; b.disabled = true;
